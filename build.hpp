@@ -532,6 +532,8 @@ void __Log_file_impl(const char* path, LogLevel level, const char* file, u32 lin
 // with the char* version's "...", overload resolution can't pick a winner per-argument.
 // fmt is by value, not const&: va_start's last named param can't be a reference type.
 #include <string>
+#include <string_view>
+#include <stdexcept>
 
 inline void __Log_impl(LogLevel level, const char* file, u32 line, std::string fmt, ...) {
     va_list args;
@@ -1235,6 +1237,7 @@ class Task {
         }
 
         void setGroup(BuildGroup& group) { group_ = &group; }
+        const std::filesystem::path& buildDir() const;
 
         // True on success. CommandOutput's exit_code was previously discarded here —
         // this is the one place that actually inspects it. Defined out-of-line, after
@@ -1289,7 +1292,7 @@ class Task {
         // tasks contribute — a Command (or, transitively, another Binary/Library)
         // sitting somewhere in the ancestor chain has no real object file to hand the
         // linker.
-        std::vector<std::filesystem::path> collectObjectFiles(const std::filesystem::path& build_dir) const {
+        std::vector<std::filesystem::path> collectObjectFiles() const {
             std::vector<std::filesystem::path> object_files;
             std::unordered_set<const Task*>    visited;
 
@@ -1300,7 +1303,7 @@ class Task {
                 visited.insert(task);
 
                 if (task->isObject()) {
-                    object_files.push_back(task->outputPath(build_dir));
+                    object_files.push_back(task->outputPath(task->buildDir()));
                 }
 
                 for (Task* parent : task->parents()) {
@@ -1330,6 +1333,7 @@ class BuildGroup {
 
         // Set once the group is registered (see Build::addGroup).
         Build* build_ = nullptr;
+        std::optional<std::filesystem::path> build_dir_override_;
 
     public:
         // No-op if the group already has its own compiler (see setCompiler) — only
@@ -1343,6 +1347,7 @@ class BuildGroup {
         void setCompiler(const std::string& compiler) { compiler_ = compiler; }
 
         void setBuild(Build& build) { build_ = &build; }
+        void setBuildDir(std::filesystem::path path) { build_dir_override_ = std::move(path); }
 
         // Defined out-of-line, after Build, since Build isn't a complete type yet here.
         const std::filesystem::path& buildDir() const;
@@ -1476,6 +1481,38 @@ concept __IsArgValue = std::same_as<T, std::string>
 
 using __ArgVariant = std::variant<std::string, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64>;
 
+// Recipes register tasks into the caller's Build; they never execute the build.
+class Component;
+
+template <typename Recipe>
+concept BuildRecipe = requires(Component& component, const typename Recipe::Options& options) {
+    { Recipe::id } -> std::convertible_to<std::string_view>;
+    { Recipe::configure(component, options) } -> std::same_as<typename Recipe::Exports>;
+};
+
+template <typename Options>
+struct ComponentRequest {
+    std::filesystem::path root;
+    Options options{};
+};
+
+class Component {
+    Build* build_;
+    std::filesystem::path source_root_;
+    std::filesystem::path build_dir_;
+
+public:
+    Component(Build& build, std::filesystem::path source_root, std::filesystem::path build_dir)
+        : build_(&build), source_root_(std::move(source_root)), build_dir_(std::move(build_dir)) {}
+
+    const std::filesystem::path& sourceRoot() const { return source_root_; }
+    const std::filesystem::path& buildDir() const { return build_dir_; }
+    std::filesystem::path source(const std::filesystem::path& path) const {
+        return std::filesystem::relative(source_root_ / path, std::filesystem::current_path());
+    }
+    BuildGroup& addGroup();
+};
+
 enum class Os { Unknown, MacOS, Linux, Windows };
 
 class Build {
@@ -1499,6 +1536,8 @@ class Build {
         // moment a later addGroup() call triggered a reallocation; list never
         // reallocates, so those addresses stay stable for the Build's whole lifetime.
         std::list<BuildGroup>                                           groups_;
+        std::list<Component> components_;
+        std::unordered_set<std::string> component_ids_;
         ThreadPool                                                      thread_pool_;
         std::unordered_map<std::filesystem::path, CompileCommandEntry> compile_commands_;
         std::mutex                                                      compile_commands_mutex_;
@@ -1613,6 +1652,19 @@ class Build {
             group.setDefaultCompiler(default_compiler_);
             group.setBuild(*this);
             return group;
+        }
+
+        template <BuildRecipe Recipe>
+        typename Recipe::Exports component(const ComponentRequest<typename Recipe::Options>& request) {
+            const std::string id(Recipe::id);
+            if (id.empty() || id == "." || id == ".." || id.find_first_of("/\\") != std::string::npos) {
+                throw std::invalid_argument("Invalid component identity: " + id);
+            }
+            if (!component_ids_.insert(id).second) {
+                throw std::invalid_argument("Component already registered: " + id);
+            }
+            components_.emplace_back(*this, std::filesystem::absolute(request.root).lexically_normal(), build_dir_ / id);
+            return Recipe::configure(components_.back(), request.options);
         }
 
         const std::filesystem::path& buildDir() const { return build_dir_; }
@@ -1740,6 +1792,17 @@ class Build {
             bool stale   = missing || std::filesystem::last_write_time(source) > std::filesystem::last_write_time(binary)
                          || std::filesystem::last_write_time(library) > std::filesystem::last_write_time(binary);
 
+            // Imported recipe headers are part of the build program too.
+            if (!stale) {
+                Object script(source);
+                for (const auto& dependency : script.listDependencies(default_compiler_, {}, {"-std=c++23"})) {
+                    if (!std::filesystem::exists(dependency) ||
+                        std::filesystem::last_write_time(dependency) > std::filesystem::last_write_time(binary)) {
+                        stale = true;
+                        break;
+                    }
+                }
+            }
             if (!stale) {
                 return;
             }
@@ -1816,7 +1879,15 @@ class Build {
         }
 };
 
-inline const std::filesystem::path& BuildGroup::buildDir() const { return build_->buildDir(); }
+inline const std::filesystem::path& BuildGroup::buildDir() const {
+    return build_dir_override_ ? *build_dir_override_ : build_->buildDir();
+}
+
+inline BuildGroup& Component::addGroup() {
+    BuildGroup& group = build_->addGroup();
+    group.setBuildDir(build_dir_);
+    return group;
+}
 
 inline void Output::assignCommandName(Build& build) {
     std::visit(
@@ -1831,11 +1902,13 @@ inline void Output::assignCommandName(Build& build) {
     );
 }
 
+inline const std::filesystem::path& Task::buildDir() const { return group_->buildDir(); }
+
 inline bool Task::execute() {
     std::filesystem::path build_dir = group_->buildDir();
     std::filesystem::path sym_links = build_dir / "sym_links";
     CommandOutput result = output_.execute(
-        group_->compiler(), build_dir, group_->includePaths(sym_links), collectObjectFiles(build_dir),
+        group_->compiler(), build_dir, group_->includePaths(sym_links), collectObjectFiles(),
         group_->compileFlags(), group_->linkFlags(), group_->linkables()
     );
 
@@ -1863,7 +1936,7 @@ inline bool Task::needsRebuild() {
     }
 
     std::filesystem::path build_dir = group_->buildDir();
-    bool                  stale     = output_.isStale(build_dir, collectObjectFiles(build_dir));
+    bool                  stale     = output_.isStale(build_dir, collectObjectFiles());
 
     // isStale() only compares the source file itself. For Object tasks, also compare
     // every header the source pulls in (via `compiler -MM`), so editing an .hpp
