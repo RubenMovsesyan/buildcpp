@@ -560,6 +560,7 @@ inline void __Log_file_impl(const char* path, LogLevel level, const char* file, 
 #include <filesystem>
 #include <forward_list>
 #include <fstream>
+#include <iterator>
 #include <functional>
 #include <initializer_list>
 #include <list>
@@ -1904,6 +1905,13 @@ inline void Output::assignCommandName(Build& build) {
 
 inline const std::filesystem::path& Task::buildDir() const { return group_->buildDir(); }
 
+// Next to every Object's .o: the exact command that built it. needsRebuild() compares it with
+// the command it would run now, so changing a flag, define, include path or the compiler
+// rebuilds the objects it affects -- timestamps alone can't see that.
+inline std::filesystem::path commandStampPath(const std::filesystem::path& object_path) {
+    return object_path.string() + ".cmd";
+}
+
 inline bool Task::execute() {
     std::filesystem::path build_dir = group_->buildDir();
     std::filesystem::path sym_links = build_dir / "sym_links";
@@ -1914,6 +1922,12 @@ inline bool Task::execute() {
 
     if (result.exit_code != 0 && !result.stderr_output.empty()) {
         RLOG(LL_ERROR, result.stderr_output);
+    }
+
+    if (result.exit_code == 0 && isObject()) {
+        if (auto entry = compileCommandEntry()) {
+            std::ofstream(commandStampPath(outputPath(build_dir)), std::ios::trunc) << entry->command;
+        }
     }
 
     return result.exit_code == 0;
@@ -1937,6 +1951,17 @@ inline bool Task::needsRebuild() {
 
     std::filesystem::path build_dir = group_->buildDir();
     bool                  stale     = output_.isStale(build_dir, collectObjectFiles());
+
+    // A different compile command than the one that built the object (see commandStampPath);
+    // a missing stamp counts as different.
+    if (!stale && isObject()) {
+        std::ifstream stamp(commandStampPath(outputPath(build_dir)));
+        std::string   built_with((std::istreambuf_iterator<char>(stamp)), std::istreambuf_iterator<char>());
+        auto          entry = compileCommandEntry();
+        if (!entry || built_with != entry->command) {
+            stale = true;
+        }
+    }
 
     // isStale() only compares the source file itself. For Object tasks, also compare
     // every header the source pulls in (via `compiler -MM`), so editing an .hpp
