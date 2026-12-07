@@ -811,6 +811,13 @@ class Object {
             cmd.push_back(source_path_.string());
 
             CommandOutput out = cmd.exec();
+            // The scan fails when the source no longer preprocesses -- e.g. a header now includes
+            // something that isn't on the include path. An empty list would read as "no header
+            // changed" and skip the compile that reports the error, so name a dependency that
+            // can't exist: the caller treats a missing dependency as stale and compiles.
+            if (out.exit_code != 0) {
+                return {std::filesystem::path("<dependency scan failed>")};
+            }
 
             std::string deps_output = out.stdout_output;
             std::erase_if(deps_output, [](char c) { return c == '\\' || c == '\n'; });
