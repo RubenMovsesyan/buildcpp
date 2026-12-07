@@ -557,6 +557,7 @@ inline void __Log_file_impl(const char* path, LogLevel level, const char* file, 
 #include <cstdio>
 #include <condition_variable>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <forward_list>
 #include <fstream>
@@ -586,6 +587,10 @@ struct CommandOutput {
         std::string stdout_output;
         std::string stderr_output;
 };
+
+// The headers a source includes (Object::listDependencies), or the compiler's stderr when the
+// scan failed.
+using DependencyScan = std::expected<std::vector<std::filesystem::path>, std::string>;
 
 class Command {
     private:
@@ -665,7 +670,8 @@ class Command {
 
             std::filesystem::remove(stderr_template);
 
-            output.exit_code = WEXITSTATUS(result);
+            // Killed by a signal (or pclose failed): not a success, whatever WEXITSTATUS reads.
+            output.exit_code = result != -1 && WIFEXITED(result) ? WEXITSTATUS(result) : -1;
             return output;
         }
 
@@ -799,7 +805,11 @@ class Object {
         // compile_flags are included here too (not just compile()): a -D flag can gate
         // an #include behind a macro, so dependency discovery run without the same
         // flags as the real compile could silently diverge from it.
-        std::vector<std::filesystem::path> listDependencies(const std::string& compiler, const std::vector<std::filesystem::path>& include_paths, const std::vector<std::string>& compile_flags) {
+        // The headers the source includes, from `compiler -MM`. Unexpected (with the compiler's
+        // stderr) when the scan fails -- the source doesn't preprocess, e.g. a header includes
+        // something that isn't on the include path, or a generated header doesn't exist yet. Each
+        // caller decides what that means; an empty list would wrongly read as "no headers".
+        DependencyScan listDependencies(const std::string& compiler, const std::vector<std::filesystem::path>& include_paths, const std::vector<std::string>& compile_flags) {
             Command cmd({compiler});
             for (const auto& flag : compile_flags) {
                 cmd.push_back(flag);
@@ -811,12 +821,8 @@ class Object {
             cmd.push_back(source_path_.string());
 
             CommandOutput out = cmd.exec();
-            // The scan fails when the source no longer preprocesses -- e.g. a header now includes
-            // something that isn't on the include path. An empty list would read as "no header
-            // changed" and skip the compile that reports the error, so name a dependency that
-            // can't exist: the caller treats a missing dependency as stale and compiles.
             if (out.exit_code != 0) {
-                return {std::filesystem::path("<dependency scan failed>")};
+                return std::unexpected(out.stderr_output);
             }
 
             std::string deps_output = out.stdout_output;
@@ -1090,15 +1096,16 @@ class Output {
             );
         }
 
-        std::vector<std::filesystem::path> listDependencies(const std::string& compiler, const std::vector<std::filesystem::path>& include_paths, const std::vector<std::string>& compile_flags) {
+        // Only an Object has dependencies to scan; every other Output has none.
+        DependencyScan listDependencies(const std::string& compiler, const std::vector<std::filesystem::path>& include_paths, const std::vector<std::string>& compile_flags) {
             return std::visit(
-                [&](auto& out) -> std::vector<std::filesystem::path> {
+                [&](auto& out) -> DependencyScan {
                     using T = std::decay_t<decltype(out)>;
 
                     if constexpr (std::same_as<T, Object>) {
                         return out.listDependencies(compiler, include_paths, compile_flags);
                     } else {
-                        return {};
+                        return std::vector<std::filesystem::path>{};
                     }
                 },
                 value_
@@ -1252,7 +1259,7 @@ class Task {
         // BuildGroup, since BuildGroup isn't a complete type yet here.
         bool execute();
 
-        std::vector<std::filesystem::path> listDependencies(const std::filesystem::path& build_dir);
+        DependencyScan listDependencies(const std::filesystem::path& build_dir);
 
         std::optional<CompileCommandEntry> compileCommandEntry();
 
@@ -1803,7 +1810,11 @@ class Build {
             // Imported recipe headers are part of the build program too.
             if (!stale) {
                 Object script(source);
-                for (const auto& dependency : script.listDependencies(default_compiler_, {}, {"-std=c++23"})) {
+                // A failed scan (a recipe header that no longer preprocesses) rebuilds too, so the
+                // compile below reports it instead of the old ./build running on.
+                const DependencyScan dependencies = script.listDependencies(default_compiler_, {}, {"-std=c++23"});
+                stale = !dependencies.has_value();
+                for (const auto& dependency : dependencies.value_or(std::vector<std::filesystem::path>{})) {
                     if (!std::filesystem::exists(dependency) ||
                         std::filesystem::last_write_time(dependency) > std::filesystem::last_write_time(binary)) {
                         stale = true;
@@ -1857,7 +1868,10 @@ class Build {
             }
 
             for (Task* task : collectTasks()) {
-                auto deps = task->listDependencies(build_dir_);
+                // A failed scan adds no ordering: it is expected on a clean build, where a generated
+                // header doesn't exist yet (its producer is ordered by an explicit depends_on), and a
+                // source that really doesn't preprocess fails at its own compile.
+                const std::vector<std::filesystem::path> deps = task->listDependencies(build_dir_).value_or(std::vector<std::filesystem::path>{});
 
                 for (const auto& dep : deps) {
                     auto it = combined.find(dep.stem());
@@ -1940,7 +1954,7 @@ inline bool Task::execute() {
     return result.exit_code == 0;
 }
 
-inline std::vector<std::filesystem::path> Task::listDependencies(const std::filesystem::path& build_dir) {
+inline DependencyScan Task::listDependencies(const std::filesystem::path& build_dir) {
     std::filesystem::path sym_links = build_dir / "sym_links";
     return output_.listDependencies(group_->compiler(), group_->includePaths(sym_links), group_->compileFlags());
 }
@@ -1977,7 +1991,13 @@ inline bool Task::needsRebuild() {
         std::filesystem::path output_path = outputPath(build_dir);
         if (std::filesystem::exists(output_path)) {
             auto output_time = std::filesystem::last_write_time(output_path);
-            for (const std::filesystem::path& dep : listDependencies(build_dir)) {
+            // A failed scan means the source no longer preprocesses: compile it, so the compiler
+            // reports the error instead of the build passing on the old object.
+            const DependencyScan dependencies = listDependencies(build_dir);
+            if (!dependencies) {
+                stale = true;
+            }
+            for (const std::filesystem::path& dep : dependencies.value_or(std::vector<std::filesystem::path>{})) {
                 std::error_code ec;
                 auto            dep_time = std::filesystem::last_write_time(dep, ec);
                 if (ec || dep_time > output_time) { // missing/unreadable dep -> rebuild
