@@ -780,8 +780,15 @@ class Object {
 
         const std::filesystem::path& sourcePath() const { return source_path_; }
 
+        // <build_dir>/<source path>, always inside build_dir: a source outside the working
+        // directory (../../engine/a.cpp, /abs/a.cpp) maps each ".." to "__" and drops the root,
+        // instead of writing its object next to the source.
         std::filesystem::path outputPath(const std::filesystem::path& build_dir) const {
-            std::filesystem::path path = build_dir / source_path_;
+            std::filesystem::path relative;
+            for (const std::filesystem::path& part : source_path_.lexically_normal().relative_path()) {
+                relative /= part == ".." ? std::filesystem::path("__") : part;
+            }
+            std::filesystem::path path = build_dir / relative;
             path.replace_extension(".o");
             return path;
         }
