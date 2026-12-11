@@ -552,6 +552,7 @@ inline void __Log_file_impl(const char* path, LogLevel level, const char* file, 
 
 #endif // RLOG_H
 
+#include <algorithm>
 #include <atomic>
 #include <concepts>
 #include <cstdio>
@@ -686,7 +687,8 @@ class Command {
             }
 
             i32 result = system(command.c_str());
-            return WEXITSTATUS(result);
+            // Killed by a signal (or system() failed): not a success, as in exec().
+            return result != -1 && WIFEXITED(result) ? WEXITSTATUS(result) : -1;
         }
 };
 
@@ -1488,13 +1490,15 @@ class ThreadPool {
         }
 };
 
+// bool: a switch, `--name` alone (no value) sets it. Every other type takes the next argument
+// as its value: `--name value`.
 template <typename T>
-concept __IsArgValue = std::same_as<T, std::string>
+concept __IsArgValue = std::same_as<T, std::string> || std::same_as<T, bool>
     || std::same_as<T, i8> || std::same_as<T, i16> || std::same_as<T, i32> || std::same_as<T, i64>
     || std::same_as<T, u8> || std::same_as<T, u16> || std::same_as<T, u32> || std::same_as<T, u64>
     || std::same_as<T, f32> || std::same_as<T, f64>;
 
-using __ArgVariant = std::variant<std::string, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64>;
+using __ArgVariant = std::variant<std::string, bool, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64>;
 
 // Recipes register tasks into the caller's Build; they never execute the build.
 class Component;
@@ -1529,6 +1533,58 @@ public:
 };
 
 enum class Os { Unknown, MacOS, Linux, Windows };
+
+// A named target: `./build <name> [words...]` builds only the tasks it depends on (and
+// everything they need), then runs its commands in order, with their output streamed. Made
+// with Build::target(); see TARGETS.md.
+class Target {
+    private:
+        std::string          name_;
+        std::string          description_;
+        std::vector<Task*>   tasks_;
+        std::vector<Command> commands_;
+        std::vector<Target*> after_;
+
+        bool comesAfter(const Target* other) const {
+            for (const Target* target : after_) {
+                if (target == other || target->comesAfter(other)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+    public:
+        Target(std::string name, std::string description) : name_(std::move(name)), description_(std::move(description)) {}
+
+        // Built (with everything it needs) before this target's commands run.
+        Target& depends_on(Task& task) {
+            tasks_.push_back(&task);
+            return *this;
+        }
+        // Run after every task is built, in the order added, through the shell (Command::run),
+        // with stdout and stderr streamed. The first non-zero exit stops the build with that
+        // exit code.
+        Target& run(Command command) {
+            commands_.push_back(std::move(command));
+            return *this;
+        }
+        // `other` first: its tasks are built along with this target's, and its commands run
+        // before this target's. Each target runs once, however many targets come after it.
+        Target& after(Target& other) {
+            if (&other == this || other.comesAfter(this)) {
+                RLOG(LL_FATAL, "Target cycle: \"" + name_ + "\" after \"" + other.name_ + "\"");
+            }
+            after_.push_back(&other);
+            return *this;
+        }
+
+        const std::string&          name() const { return name_; }
+        const std::string&          description() const { return description_; }
+        const std::vector<Task*>&   tasks() const { return tasks_; }
+        const std::vector<Command>& commands() const { return commands_; }
+        const std::vector<Target*>& afterTargets() const { return after_; }
+};
 
 class Build {
     private:
@@ -1570,6 +1626,8 @@ class Build {
         // value into, without needing T at the point it's actually scanning argv.
         std::unordered_map<std::string, __ArgVariant>                  arg_defs_;
         std::unordered_map<std::string, __ArgVariant>                  arg_values_;
+        // list: target() hands out references that must stay valid as more are added.
+        std::list<Target>                                               targets_;
 
     public:
         Build(const std::filesystem::path& build_dir, const std::string& compiler, int argc, char** argv)
@@ -1606,6 +1664,10 @@ class Build {
                     RLOG(LL_ERROR, "Unknown argument: --" + name);
                     continue;
                 }
+                if (std::holds_alternative<bool>(def->second)) {
+                    arg_values_[name] = true; // a switch: no value
+                    continue;
+                }
 
                 if (i + 1 >= argc_) {
                     RLOG(LL_ERROR, "Missing value for --" + name);
@@ -1623,6 +1685,8 @@ class Build {
 
                         if constexpr (std::same_as<T, std::string>) {
                             arg_values_[name] = raw;
+                        } else if constexpr (std::same_as<T, bool>) {
+                            // handled above: a switch takes no value
                         } else if constexpr (std::floating_point<T>) {
                             try {
                                 arg_values_[name] = static_cast<T>(std::stod(raw));
@@ -1659,6 +1723,34 @@ class Build {
                 return *value;
             }
             return std::nullopt;
+        }
+
+        // A named target, run as `./build <name> [words...]`. Without a name on the command line
+        // the build does what it always did: every registered task, and no target's commands.
+        // `help` is built in: `./build help` lists the targets. Names are unique.
+        Target& target(const std::string& name, const std::string& description = "") {
+            if (name.empty() || name.starts_with("-") || name == "help") {
+                throw std::invalid_argument("Invalid target name: \"" + name + "\"");
+            }
+            if (findTarget(name) != nullptr) {
+                throw std::invalid_argument("Target already defined: " + name);
+            }
+            return targets_.emplace_back(name, description);
+        }
+
+        // The target named on the command line (its first word that isn't a flag or a flag's
+        // value), or "" for the default build. Known as soon as Build exists, so a recipe can
+        // configure for it. A bool flag (defineArg<bool>) takes no value: define those before
+        // asking, or the word after one is taken as its value.
+        std::string selectedTarget() const {
+            const std::vector<std::string> words = positionals();
+            return words.empty() ? std::string{} : words.front();
+        }
+
+        // The words after the target's name: `./build package release` -> {"release"}.
+        std::vector<std::string> targetArgs() const {
+            const std::vector<std::string> words = positionals();
+            return words.size() <= 1 ? std::vector<std::string>{} : std::vector<std::string>(words.begin() + 1, words.end());
         }
 
         BuildGroup& addGroup() {
@@ -1744,12 +1836,29 @@ class Build {
         }
 
         void build() {
+            const std::string selected = selectedTarget();
+            if (selected == "help") {
+                printTargets();
+                return;
+            }
+            // The selected target and the ones it comes after, those first, each once.
+            std::vector<Target*> chain;
+            if (!selected.empty()) {
+                Target* target = findTarget(selected);
+                if (target == nullptr) {
+                    RLOG(LL_ERROR, "Unknown target: " + selected);
+                    printTargets();
+                    std::exit(2);
+                }
+                orderTargets(*target, chain);
+            }
+
             buildDAG();
 	    print();
 
             thread_pool_.start(jobs_);
 
-            std::forward_list<Task*> pending = collectTasks();
+            std::forward_list<Task*> pending = selected.empty() ? collectTasks() : neededTasks(chain);
 
             while (!pending.empty()) {
                 auto prev = pending.before_begin();
@@ -1769,10 +1878,99 @@ class Build {
             }
 
             thread_pool_.waitAll();
+            if (!selected.empty()) {
+                // compile_commands.json still lists every object, built this time or not, so
+                // building one target doesn't shrink what an editor sees.
+                for (Task* task : collectTasks()) {
+                    if (auto entry = task->compileCommandEntry()) {
+                        recordCompileCommand(std::move(*entry));
+                    }
+                }
+            }
             exportCompileCommands();
+
+            for (Target* target : chain) {
+                for (const Command& command : target->commands()) {
+                    RLOG(LL_INFO, "[" + target->name() + "] " + command.string());
+                    if (const i32 code = command.run(); code != 0) {
+                        RLOG(LL_ERROR, "Target " + target->name() + " failed: exit " + std::to_string(code) + " from " + command.string());
+                        std::exit(code > 0 ? code : 1);
+                    }
+                }
+            }
         }
 
     private:
+        // argv's words that are neither flags nor a flag's value. -j and every --flag take a
+        // value (the next argument), except a defined bool flag, which takes none.
+        std::vector<std::string> positionals() const {
+            std::vector<std::string> words;
+            for (int i = 1; i < argc_; ++i) {
+                const std::string token = argv_[i];
+                if (token == "-j") {
+                    ++i;
+                    continue;
+                }
+                if (token.starts_with("--")) {
+                    const auto def = arg_defs_.find(token.substr(2));
+                    if (def == arg_defs_.end() || !std::holds_alternative<bool>(def->second)) {
+                        ++i;
+                    }
+                    continue;
+                }
+                words.push_back(token);
+            }
+            return words;
+        }
+
+        Target* findTarget(const std::string& name) {
+            for (Target& target : targets_) {
+                if (target.name() == name) {
+                    return &target;
+                }
+            }
+            return nullptr;
+        }
+
+        void orderTargets(Target& target, std::vector<Target*>& chain) {
+            if (std::find(chain.begin(), chain.end(), &target) != chain.end()) {
+                return;
+            }
+            for (Target* first : target.afterTargets()) {
+                orderTargets(*first, chain);
+            }
+            chain.push_back(&target);
+        }
+
+        // The chain's tasks and everything they need, transitively (after buildDAG(), so the
+        // header-order edges count too). Every parent of a task here is here, so the dispatch
+        // loop's parent counts reach zero.
+        std::forward_list<Task*> neededTasks(const std::vector<Target*>& chain) {
+            std::unordered_set<Task*> needed;
+            std::function<void(Task*)> visit = [&](Task* task) {
+                if (!needed.insert(task).second) {
+                    return;
+                }
+                for (Task* parent : task->parents()) {
+                    visit(parent);
+                }
+            };
+            for (Target* target : chain) {
+                for (Task* task : target->tasks()) {
+                    visit(task);
+                }
+            }
+            return std::forward_list<Task*>(needed.begin(), needed.end());
+        }
+
+        void printTargets() const {
+            std::printf("targets (./build <target> [words...]; no target: build everything):\n");
+            std::printf("  %-16s %s\n", "help", "list the targets");
+            for (const Target& target : targets_) {
+                std::printf("  %-16s %s\n", target.name().c_str(), target.description().c_str());
+            }
+        }
+
         // Dedicated, hardcoded parse — separate from the generic defineArg()/parseArgs()
         // system, since -j is a build-tool built-in, not something a script opts into.
         // First occurrence wins; a missing/unparseable value falls back to the default

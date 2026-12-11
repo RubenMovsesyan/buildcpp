@@ -1,12 +1,13 @@
 # Component recipes (initial API)
 
-Include the caller's `buildcpp/cuda.hpp` for this CUDA-enabled example, then the dependency's recipe header.
+Include the caller's `buildcpp/build.hpp` (and `cuda.hpp` if the dependency uses CUDA), then the dependency's recipe header.
+The options are the dependency's own (GameEngine's: a toolchain and its registered libraries).
 Recipes must not include their own nested buildcpp checkout.
 
 ```cpp
 auto engine = build.component<gameengine::GameEngine>({
     .root = "external/GameEngine",
-    .options = {.cuda = buildcpp::cuda::require()},
+    .options = {.toolchain = toolchain, .libraries = &libraries},
 });
 ```
 
@@ -55,3 +56,7 @@ clang device-only PTX command (default compiler clang++). It validates runtime
 headers and libdevice, requires an NVPTX-capable clang, and does not invoke nvcc
 or link libcudart. The caller owns output directories and task staleness, as with
 other Command outputs. Compiler/toolkit compatibility is diagnosed by clang.
+
+## Named targets
+
+`./build <target> [words...]`: see TARGETS.md.
