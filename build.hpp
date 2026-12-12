@@ -1812,15 +1812,27 @@ class Build {
                 return;
             }
 
+            // JSON strings: a define like '-DNAME="value"' carries quotes, a Windows path backslashes.
+            const auto quoted = [](std::string_view text) {
+                std::string out = "\"";
+                for (const char c : text) {
+                    if (c == '"' || c == '\\') {
+                        out += '\\';
+                    }
+                    out += c;
+                }
+                return out + "\"";
+            };
+
             file << "[\n";
 
             usize i     = 0;
             usize total = compile_commands_.size();
             for (const auto& [key, entry] : compile_commands_) {
                 file << "\t{\n";
-                file << "\t\t\"directory\": \"" << entry.directory.string() << "\",\n";
-                file << "\t\t\"command\": \"" << entry.command << "\",\n";
-                file << "\t\t\"file\": \"" << entry.file.string() << "\"\n";
+                file << "\t\t\"directory\": " << quoted(entry.directory.string()) << ",\n";
+                file << "\t\t\"command\": " << quoted(entry.command) << ",\n";
+                file << "\t\t\"file\": " << quoted(entry.file.string()) << "\n";
                 file << "\t}";
                 file << (++i < total ? ",\n" : "\n");
             }
@@ -2041,7 +2053,7 @@ class Build {
             Command compile_cmd({default_compiler_, "-std=c++23", source.string(), "-o", binary.string()});
             CommandOutput compile_result = compile_cmd.exec();
             if (compile_result.exit_code != 0) {
-                RLOG(LL_FATAL, "Failed to rebuild " + binary.string() + ": " + compile_result.stderr_output);
+                RLOG(LL_FATAL, "Failed to rebuild %s: %s", binary.string().c_str(), compile_result.stderr_output.c_str());
             }
 
             Command run_cmd({"./" + binary.string()});
@@ -2147,7 +2159,7 @@ inline bool Task::execute() {
     );
 
     if (result.exit_code != 0 && !result.stderr_output.empty()) {
-        RLOG(LL_ERROR, result.stderr_output);
+        RLOG(LL_ERROR, "%s", result.stderr_output.c_str()); // the compiler's text is not a format: clang quotes printf lines
     }
 
     if (result.exit_code == 0 && isObject()) {
